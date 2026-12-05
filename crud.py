@@ -118,7 +118,7 @@ def verificar_recorrencia_assincrona(
         lat (float): latitude da detecção, em graus decimais.
         lon (float): longitude da detecção, em graus decimais.
         raio_metros (float, optional): raio de tolerância, em metros.
-            Padrão: 15.0 (justificado na seção 3.6 do TCC).
+            Padrão: 15.0.
 
     Returns:
         None: os registros são gravados no banco.
@@ -131,8 +131,7 @@ def verificar_recorrencia_assincrona(
     Note:
         A associação depende do erro da odometria: com 15 m, dois registros do
         mesmo resíduo são associados com probabilidade de pelo menos 95 %
-        enquanto o erro de posição por eixo for de até cerca de 4 m (seção 4.7
-        do TCC).
+        enquanto o erro de posição por eixo for de até cerca de 4 m.
 
     Example:
         >>> background_tasks.add_task(
