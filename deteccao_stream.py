@@ -1,11 +1,26 @@
-"""
-deteccao_stream.py – Detecção de resíduos em tempo real com YOLOv8 + DJI Tello.
+"""Detecção de resíduos em tempo real com YOLOv8 e DJI Tello.
 
-Arquitetura de 3 Threads Isoladas:
-  - Thread 1 (Heartbeat/Anti-Queda Isolado): Daemon enviando send_rc_control(0, 0, 0, 0) a cada 1.5s
-  - Thread 2 (Gerenciador de Vídeo Nativo): djitellopy.BackgroundFrameRead via PyAV (porta UDP 11111)
-  - Thread 3 (YOLO Assíncrono): Inferência paralela em GPU/CPU atualizando estado global sem travar o vídeo
-  - Loop Principal: Gerador MJPEG fluido a 30 FPS renderizando anotações e telemetria
+Gera o vídeo MJPEG anotado consumido pela página de Detecção e mantém o estado
+usado pela rota de registro de infrações. O processamento usa três threads e
+um laço principal:
+
+* Thread 1 (heartbeat): envia ``send_rc_control(0, 0, 0, 0)`` a cada 1,5 s
+  para que o Tello não pouse sozinho após cerca de 15 s sem comandos.
+* Thread 2 (vídeo): ``djitellopy.BackgroundFrameRead``, que decodifica o
+  H.264 da porta UDP 11111 com PyAV.
+* Thread 3 (inferência): executa o YOLOv8 sobre o quadro mais recente, na GPU
+  quando disponível, sem travar o vídeo.
+* Laço principal: desenha as caixas e a telemetria, estima a posição por
+  odometria e codifica cada quadro em JPEG.
+
+Attributes:
+    _CONF_THRESHOLD (float): limiar de confiança das detecções (0,60).
+    _INFER_IMGSZ (int): lado maior da imagem de inferência, em pixels (320).
+    _METROS_PARA_GRAUS (float): fator de conversão de metros para graus
+        (0,000009 grau por metro).
+    _MAX_FALHAS_GPU (int): falhas seguidas na GPU antes de passar para a CPU (5).
+    _CAPTURA_MAX_IDADE_S (float): idade máxima, em segundos, do quadro aceito
+        no registro de infração (3,0).
 """
 
 import logging
@@ -74,7 +89,21 @@ _estado_captura = {
 
 
 def definir_origem(lat: float, lon: float) -> None:
-    """Define as coordenadas de decolagem como origem da navegação estimada do HUD."""
+    """Define as coordenadas de decolagem como origem da odometria.
+
+    Chamada pela rota ``POST /missao/decolar``. A nova origem é aplicada pelo laço
+    principal do stream no próximo quadro processado.
+
+    Args:
+        lat (float): latitude do ponto de decolagem, em graus decimais.
+        lon (float): longitude do ponto de decolagem, em graus decimais.
+
+    Returns:
+        None
+
+    Example:
+        >>> definir_origem(-23.52223000, -46.67362000)
+    """
     with _estado_captura["lock"]:
         _estado_captura["origem_pendente"] = (lat, lon)
         _estado_captura["lat"], _estado_captura["lon"] = lat, lon
@@ -82,9 +111,18 @@ def definir_origem(lat: float, lon: float) -> None:
 
 
 def obter_captura() -> dict | None:
-    """
-    Retorna uma cópia do estado atual para registrar uma infração
-    (frame, confiança, lat, lon) ou None se não houver frame recente.
+    """Devolve uma cópia do estado atual para o registro de uma infração.
+
+    Returns:
+        dict | None: dicionário com as chaves ``frame`` (numpy.ndarray BGR já
+        anotado), ``confianca`` (float, maior confiança da última inferência),
+        ``lat`` e ``lon`` (float, posição estimada). Devolve ``None`` se não houver
+        quadro ou se o último quadro tiver mais de ``_CAPTURA_MAX_IDADE_S``
+        segundos.
+
+    Note:
+        O estado só é publicado quando o stream roda com a IA ativada
+        (``usar_ia=True``).
     """
     with _estado_captura["lock"]:
         frame = _estado_captura["frame"]
@@ -102,6 +140,19 @@ def obter_captura() -> dict | None:
 # Funções Auxiliares
 # ---------------------------------------------------------------------------
 def _carregar_modelo(caminho: Path | str | None = None) -> YOLO:
+    """Carrega os pesos do YOLOv8 usados na inferência.
+
+    Args:
+        caminho (pathlib.Path | str | None, optional): arquivo de pesos. Se
+            omitido, usa a variável de ambiente ``YOLO_MODEL_PATH`` ou, na falta
+            dela, ``models/best.pt``.
+
+    Returns:
+        ultralytics.YOLO: modelo carregado.
+
+    Raises:
+        FileNotFoundError: se o arquivo de pesos não existir.
+    """
     caminho = Path(caminho or os.getenv("YOLO_MODEL_PATH", str(_MODEL_PATH)))
     if not caminho.exists():
         raise FileNotFoundError(f"Modelo YOLO não encontrado em '{caminho}'.")
@@ -110,6 +161,22 @@ def _carregar_modelo(caminho: Path | str | None = None) -> YOLO:
 
 
 def _desenhar_hud(frame, bateria: int, velocidade: float, lat: float, lon: float) -> None:
+    """Escreve a telemetria no canto superior esquerdo do quadro (HUD).
+
+    O quadro é alterado no próprio array. O texto recebe uma sombra preta para
+    continuar legível sobre fundos claros.
+
+    Args:
+        frame (numpy.ndarray): quadro BGR a ser anotado.
+        bateria (int): carga da bateria, em %.
+        velocidade (float): velocidade horizontal informada pelo drone, exibida
+            como cm/s (a unidade é discutida na seção 3.6.3 do TCC).
+        lat (float): latitude estimada, em graus decimais.
+        lon (float): longitude estimada, em graus decimais.
+
+    Returns:
+        None
+    """
     linhas = [
         f"BAT: {bateria}%",
         f"VEL: {velocidade:.1f} cm/s",
@@ -124,6 +191,17 @@ def _desenhar_hud(frame, bateria: int, velocidade: float, lat: float, lon: float
 
 
 def _frame_para_jpeg(frame) -> bytes:
+    """Codifica um quadro em JPEG com qualidade 80.
+
+    Args:
+        frame (numpy.ndarray): quadro BGR.
+
+    Returns:
+        bytes: imagem JPEG codificada.
+
+    Raises:
+        RuntimeError: se o OpenCV não conseguir codificar o quadro.
+    """
     sucesso, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
     if not sucesso:
         raise RuntimeError("Falha ao codificar frame em JPEG.")
@@ -134,11 +212,20 @@ def _frame_para_jpeg(frame) -> bytes:
 # Thread 1: Heartbeat Anti-Queda Isolado
 # ---------------------------------------------------------------------------
 def _thread_heartbeat_anti_queda(tello: Tello, stop_event: threading.Event) -> None:
-    """
-    Roda em segundo plano em uma Thread Daemon.
-    Envia comando neutro RC (0, 0, 0, 0) a cada 1.5 segundos para impedir que
-    o firmware do Tello acione o failsafe de auto-pouso (timeout de 15 segundos).
-    Totalmente isolado do processamento de vídeo e da inferência de IA.
+    """Mantém o drone no ar com um comando neutro a cada 1,5 s (Thread 1).
+
+    O firmware do Tello pousa automaticamente após cerca de 15 s sem receber
+    comandos. Esta função roda em uma thread daemon, separada do vídeo e da
+    inferência; falhas pontuais de envio são registradas no log sem interromper
+    o laço.
+
+    Args:
+        tello (djitellopy.Tello): instância compartilhada do drone.
+        stop_event (threading.Event): sinal de parada; quando acionado, a thread
+            termina em até 1,5 s.
+
+    Returns:
+        None
     """
     logger.info("Thread 1 (Heartbeat Anti-Queda) iniciada.")
     while not stop_event.is_set():
@@ -155,7 +242,16 @@ def _thread_heartbeat_anti_queda(tello: Tello, stop_event: threading.Event) -> N
 # Thread 3: YOLO Assíncrono
 # ---------------------------------------------------------------------------
 def _maior_confianca(resultado) -> float:
-    """Extrai a maior confiança das detecções de um resultado YOLO (0.0 se vazio)."""
+    """Devolve a maior confiança entre as caixas de um resultado do YOLO.
+
+    Args:
+        resultado (ultralytics.engine.results.Results | None): resultado de uma
+            inferência.
+
+    Returns:
+        float: maior confiança, de 0 a 1, ou 0.0 se não houver caixas ou se o
+        resultado for inválido.
+    """
     try:
         boxes = getattr(resultado, "boxes", None)
         if boxes is None or len(boxes) == 0:
@@ -166,18 +262,29 @@ def _maior_confianca(resultado) -> float:
 
 
 def _thread_ia_yolo(modelo: YOLO, stop_event: threading.Event) -> None:
-    """
-    Roda a inferência YOLO em uma thread paralela dedicada.
-    Consome uma cópia do frame mais recente, executa a predição na GPU/CPU
-    e atualiza a variável global _estado_ia sem travar o loop de renderização MJPEG.
+    """Executa a inferência do YOLOv8 em paralelo ao vídeo (Thread 3).
 
-    Blindagem contra "morte silenciosa":
-      - TODO o corpo do loop está em try/except: erro em um frame é logado e o loop continua.
-      - O evento é limpo a cada iteração e o frame é verificado mesmo em timeout,
-        então um sinal perdido nunca deixa a thread esperando para sempre.
-      - Os locks usam `with` (equivalente a try/finally): sempre liberados, mesmo com exceção.
-      - Após _MAX_FALHAS_GPU falhas seguidas na GPU, a inferência cai para CPU.
-      - Qualquer saída inesperada da thread é logada como CRITICAL (o watchdog a reinicia).
+    Consome sempre o quadro mais recente publicado pelo laço principal, sem fila,
+    e grava o resultado em ``_estado_ia``. Assim o vídeo segue no ritmo da câmera
+    e as caixas exibidas correspondem à última inferência concluída.
+
+    Args:
+        modelo (ultralytics.YOLO): modelo carregado por :func:`_carregar_modelo`.
+        stop_event (threading.Event): sinal de parada da thread.
+
+    Returns:
+        None
+
+    Raises:
+        BaseException: um erro fora do laço é registrado como CRITICAL e
+            propagado; o watchdog do laço principal reinicia a thread.
+
+    Note:
+        Um erro em um quadro é registrado e o quadro é descartado, sem encerrar a
+        thread. Depois de ``_MAX_FALHAS_GPU`` falhas seguidas na GPU, a inferência
+        passa para a CPU. O evento de novo quadro é limpo a cada volta e a espera
+        tem tempo limite de 0,05 s, para que um sinal perdido não deixe a thread
+        parada.
     """
     logger.info("Thread 3 (YOLO Assíncrono) iniciada.")
     evento = _estado_ia["evento_novo_frame"]
@@ -250,7 +357,20 @@ def _thread_ia_yolo(modelo: YOLO, stop_event: threading.Event) -> None:
 
 
 def _iniciar_thread_ia(modelo: YOLO, stop_event: threading.Event) -> threading.Thread:
-    """Cria e inicia a Thread 3 (YOLO). Usada na inicialização e pelo watchdog."""
+    """Cria e inicia a thread de inferência (Thread 3).
+
+    Usada na abertura do stream e pelo watchdog, quando a thread anterior deixa
+    de estar ativa.
+
+    Args:
+        modelo (ultralytics.YOLO): modelo carregado.
+        stop_event (threading.Event): sinal de parada compartilhado com as demais
+            threads.
+
+    Returns:
+        threading.Thread: thread daemon já iniciada, com o nome
+        ``Thread-YOLO-Inferencia``.
+    """
     thread = threading.Thread(
         target=_thread_ia_yolo,
         args=(modelo, stop_event),
@@ -265,10 +385,40 @@ def _iniciar_thread_ia(modelo: YOLO, stop_event: threading.Event) -> threading.T
 # Gerador Principal MJPEG (Thread 2 + Pipeline de Streaming)
 # ---------------------------------------------------------------------------
 def gerar_stream_deteccao(tello: Tello, modelo_path: str | None = None, usar_ia: bool = True) -> Generator[bytes, None, None]:
-    """
-    Gerador principal de stream MJPEG utilizando a Arquitetura de 3 Threads Isoladas.
-    O ritmo de geração é ditado pelo fluxo da câmera sem introduzir sleeps artificiais.
-    Se usar_ia=False, a Thread 3 (YOLO) não é instanciada e não há plot de IA.
+    """Gera o vídeo MJPEG anotado com as detecções e a telemetria.
+
+    Conecta ao drone, liga a câmera e inicia as threads de heartbeat, de vídeo e,
+    se ``usar_ia`` for verdadeiro, de inferência. A cada quadro, desenha as caixas
+    da última inferência, atualiza a posição por odometria (Equações 10 e 11 do
+    TCC), escreve a telemetria e entrega o quadro em JPEG. O ritmo é o da câmera,
+    sem pausas artificiais.
+
+    Args:
+        tello (djitellopy.Tello): instância compartilhada do drone (Singleton de
+            main.py).
+        modelo_path (str | None, optional): arquivo de pesos; se omitido, segue a
+            regra de :func:`_carregar_modelo`.
+        usar_ia (bool, optional): se falso, transmite o vídeo sem inferência e sem
+            publicar o estado de captura. Padrão: True.
+
+    Yields:
+        bytes: uma parte ``multipart/x-mixed-replace`` com o cabeçalho
+        ``Content-Type: image/jpeg`` e o quadro JPEG.
+
+    Raises:
+        FileNotFoundError: se ``usar_ia`` for verdadeiro e o arquivo de pesos não
+            existir (na primeira iteração, antes da conexão com o drone).
+
+    Note:
+        Com bateria abaixo de 10 % na abertura, o gerador termina sem transmitir.
+        Ao terminar, por desconexão do navegador ou por erro, as threads são
+        paradas, a câmera é desligada (``streamoff``) e o estado global é limpo.
+        Um erro em um quadro descarta só aquele quadro.
+
+    Example:
+        >>> StreamingResponse(
+        ...     gerar_stream_deteccao(drone_global, usar_ia=True),
+        ...     media_type="multipart/x-mixed-replace; boundary=frame")
     """
     modelo = _carregar_modelo(modelo_path) if usar_ia else None
     stop_event = threading.Event()
@@ -465,4 +615,4 @@ def gerar_stream_deteccao(tello: Tello, modelo_path: str | None = None, usar_ia:
                 _estado_captura["frame"] = None
                 _estado_captura["confianca"] = 0.0
 
-        logger.info("Recursos liberados e gerador de stream finalizado.")
+        logger.info("Recursos liberados e gerador de stream finalizado.")
