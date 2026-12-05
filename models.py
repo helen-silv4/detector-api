@@ -1,7 +1,7 @@
 """Modelos ORM das tabelas voo, deteccao e recorrencia.
 
 As tabelas são criadas por ``Base.metadata.create_all`` na inicialização da
-API (main.py). O script SQL equivalente está no Apêndice B do TCC.
+API (main.py).
 """
 
 import datetime

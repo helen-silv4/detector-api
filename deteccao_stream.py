@@ -170,7 +170,7 @@ def _desenhar_hud(frame, bateria: int, velocidade: float, lat: float, lon: float
         frame (numpy.ndarray): quadro BGR a ser anotado.
         bateria (int): carga da bateria, em %.
         velocidade (float): velocidade horizontal informada pelo drone, exibida
-            como cm/s (a unidade é discutida na seção 3.6.3 do TCC).
+            como cm/s (o guia do SDK 2.0 não informa a unidade).
         lat (float): latitude estimada, em graus decimais.
         lon (float): longitude estimada, em graus decimais.
 
@@ -389,8 +389,8 @@ def gerar_stream_deteccao(tello: Tello, modelo_path: str | None = None, usar_ia:
 
     Conecta ao drone, liga a câmera e inicia as threads de heartbeat, de vídeo e,
     se ``usar_ia`` for verdadeiro, de inferência. A cada quadro, desenha as caixas
-    da última inferência, atualiza a posição por odometria (Equações 10 e 11 do
-    TCC), escreve a telemetria e entrega o quadro em JPEG. O ritmo é o da câmera,
+    da última inferência, atualiza a posição por odometria (velocidade
+    multiplicada pelo tempo desde o quadro anterior), escreve a telemetria e entrega o quadro em JPEG. O ritmo é o da câmera,
     sem pausas artificiais.
 
     Args:
@@ -615,4 +615,4 @@ def gerar_stream_deteccao(tello: Tello, modelo_path: str | None = None, usar_ia:
                 _estado_captura["frame"] = None
                 _estado_captura["confianca"] = 0.0
 
-        logger.info("Recursos liberados e gerador de stream finalizado.")
+        logger.info("Recursos liberados e gerador de stream finalizado.")
