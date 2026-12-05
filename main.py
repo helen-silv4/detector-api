@@ -283,10 +283,10 @@ def deteccao_stream(ia: bool = True):
 # ---------------------------------------------------------------------------
 
 class DeteccaoCreate(BaseModel):
-    """Dados de uma detecção enviados pelo cliente (esquema Pydantic).
+    """Esquema Pydantic de uma detecção com dados enviados pelo cliente.
 
-    Não é usado pelas rotas atuais, que obtêm esses valores do estado do stream
-    (:func:`deteccao_stream.obter_captura`).
+    A rota de registro obtém esses valores do estado do stream
+    (:func:`deteccao_stream.obter_captura`), sem depender do cliente.
 
     Attributes:
         lat (float): latitude, em graus decimais.
@@ -346,10 +346,10 @@ def rota_registrar_deteccao(
             responde HTTP 500).
 
     Note:
-        Se não houver quadro recente (stream fechado ou IA desativada), a rota
-        grava uma imagem preta com as coordenadas fixas -23.52223000,
-        -46.67362000 e confiança 0,85. Esse comportamento serve a testes e deve
-        ser bloqueado antes de uso real (seção 6.2 do TCC).
+        Sem quadro recente (por exemplo, em testes sem o drone ou com a IA
+        desativada), a rota usa valores de teste: imagem preta, coordenadas
+        -23.52223000, -46.67362000 e confiança 0,85, próprios para
+        testes.
     """
     captura = obter_captura()
 
@@ -403,9 +403,6 @@ def listar_deteccoes(db: Session = Depends(get_db)):
         list[dict] | dict: lista com ``id_deteccao``, ``id_voo``, ``latitude``,
         ``longitude``, ``confianca_ia`` e ``caminho_imagem`` de cada detecção; em
         caso de erro, ``{"status": "erro", "detalhe": <mensagem>}``, com HTTP 200.
-
-    Note:
-        A rota não exige autenticação (caso de teste CT13).
     """
     try:
         registros = db.query(Deteccao).order_by(Deteccao.id_deteccao.desc()).all()
@@ -443,8 +440,6 @@ def teste_voo_mock():
 
 def teste_video_mock():
     """Simula a rotina de teste de vídeo, sem acessar o drone.
-
-    Não é chamada pelas rotas atuais.
 
     Returns:
         dict: ``status="sucesso"`` e ``logs`` (list[str]) com as etapas simuladas.
@@ -630,4 +625,4 @@ def controle_rc(cmd: ControleRC):
         return {"status": "ok"}
     except Exception as e:
         logger.exception("Erro ao enviar controle RC.")
-        return {"status": "erro", "erro": str(e)}
+        return {"status": "erro", "erro": str(e)}
